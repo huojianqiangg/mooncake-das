@@ -1,35 +1,38 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
-// mc_copy_kernel.cpp
 #include <hip/hip_runtime.h>
 #include <stdint.h>
 
-extern "C" __global__ __launch_bounds__(1024) void MCCopyKernel(uint64_t dst_addr, uint64_t src_addr, uint64_t size) {
-    /**
-     * CRITICAL: Addresses are passed as uint64_t instead of pointers.
-     * This bypasses the HIP Runtime (UMD) memory object validation, which would
-     * otherwise crash when encountering addresses not allocated via hipMalloc.
-     */
-    uint4* dst_v = (uint4*)dst_addr;
-    uint4* src_v = (uint4*)src_addr;
-    uint64_t n_v4 = size / 16;
+struct MCBatchItem {
+    uint64_t src, dst, bytes;
+};
+static_assert(sizeof(MCBatchItem) == 24, "descriptor ABI");
 
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)blockDim.x * gridDim.x;
-
-    for (uint64_t i = tid; i < n_v4; i += stride) {
-        dst_v[i] = src_v[i];
+extern "C" __global__ __launch_bounds__(256) void MCBatchCopyKernel(uint64_t table) {
+    const MCBatchItem op = reinterpret_cast<const MCBatchItem*>(table)[blockIdx.y];
+    uint64_t dst = op.dst, src = op.src, bytes = op.bytes;
+    const uint64_t tid = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    uint64_t offset = 0;
+    if (((dst ^ src) & 15) == 0) {
+        // Equal misalignment only needs a short byte prefix before uint4.
+        const uint64_t pad = (-dst) & 15;
+        const uint64_t head = pad < bytes ? pad : bytes;
+        if (tid < head)
+            reinterpret_cast<uint8_t*>(dst)[tid] =
+                reinterpret_cast<const uint8_t*>(src)[tid];
+        dst += head;
+        src += head;
+        bytes -= head;
+        const auto* in = reinterpret_cast<const uint4*>(src);
+        auto* out = reinterpret_cast<uint4*>(dst);
+        const uint64_t count = bytes / sizeof(uint4);
+        for (uint64_t i = tid; i < count; i += stride) out[i] = in[i];
+        offset = count * sizeof(uint4);
     }
-
-    uint64_t remaining_bytes = size % 16;
-    if (tid == 0 && remaining_bytes > 0) {
-        uint64_t processed_bytes = n_v4 * 16;
-        uint8_t* d_tail = (uint8_t*)dst_addr + processed_bytes;
-        uint8_t* s_tail = (uint8_t*)src_addr + processed_bytes;
-        for (uint64_t i = 0; i < remaining_bytes; ++i) {
-            d_tail[i] = s_tail[i];
-        }
-    }
+    for (uint64_t i = tid; i < bytes - offset; i += stride)
+        reinterpret_cast<uint8_t*>(dst)[offset + i] =
+            reinterpret_cast<const uint8_t*>(src)[offset + i];
     return;
 }

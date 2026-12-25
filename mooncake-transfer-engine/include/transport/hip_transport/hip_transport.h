@@ -9,9 +9,12 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <string>
 #include <vector>
 #include <utility>
@@ -26,6 +29,7 @@
 namespace mooncake {
 
 class TransferMetadata;
+namespace hip_batch { struct Range; }
 
 class HipTransport : public Transport {
    public:
@@ -69,23 +73,37 @@ class HipTransport : public Transport {
     const char* getName() const override { return "hip"; }
 
    private:
+    bool registrationCurrent(uint64_t id, const SegmentDesc& expected);
+    int relocateWithRange(uint64_t& dest_addr, uint64_t length,
+                          uint64_t target_id, hip_batch::Range* registration,
+                          const SegmentDesc& desc);
+
     struct OpenedShmEntry {
         void* shm_addr;
         uint64_t length;
+        std::string shm_name;
     };
 
     struct PendingTransfer {
         hipEvent_t event;
+        hipStream_t stream;
         int device_id;
         Slice* slice;
     };
+
+    static Slice* publishSlice(const TransferRequest& request,
+                               TransferTask& task, uint64_t dest_addr);
+
+    template <class RequestAt, class TaskAt>
+    Status submitRequests(size_t n, RequestAt requestAt, TaskAt taskAt,
+                          size_t& submitted);
 
     // Start async transfer and return pending transfer info
     Status startAsyncTransfer(const TransferRequest& request,
                               TransferTask& task, PendingTransfer& pending);
 
     // Synchronize pending transfers
-    void synchronizePendingTransfers(
+    bool synchronizePendingTransfers(
         std::vector<PendingTransfer>& pending_transfers);
 
     std::unordered_map<std::pair<uint64_t, uint64_t>, OpenedShmEntry, PairHash>
@@ -93,18 +111,23 @@ class HipTransport : public Transport {
     RWSpinlock remap_lock_;
     bool use_fabric_mem_;
 
-    std::mutex register_mutex_;
+    std::shared_mutex register_mutex_;
+    // A failed stream drain invalidates completion guarantees on all threads.
+    std::atomic<bool> drain_failed_{false};
 
     // Stream and event pools for async operations
     StreamPool stream_pool_;
     EventPool event_pool_;
 
-#ifdef USE_HYGON
-    // Copy kernels for Hygon HCU fabric memory
-    bool module_loaded_ = false;
-    std::unordered_map<int, hipModule_t> device_copy_modules_;
-    std::unordered_map<int, hipFunction_t> device_copy_funcs_;
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
+    // One worker owns one device, selected before transport construction.
+    int copy_device_ = -1;
+    hipModule_t copy_module_ = nullptr;
+    hipFunction_t batch_kernel_ = nullptr;
     void loadCopyModule();
+    template <class RequestAt, class TaskAt>
+    Status submitBatch(size_t n, RequestAt requestAt, TaskAt taskAt,
+                       size_t& submitted);
 #endif
 };
 

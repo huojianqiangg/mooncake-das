@@ -20,7 +20,8 @@
 
 #include <glog/logging.h>
 
-#include <cassert>
+#include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cerrno>
@@ -28,6 +29,7 @@
 #include <unistd.h>
 #include <sys/syscall.h>
 
+#include "batch_lookup.h"
 #include "common.h"
 #include "common/serialization.h"
 #include "config.h"
@@ -75,9 +77,7 @@ static hipError_t hipHsaExtRpcMemoryDetach(void* shm_addr) {
 #include "hip/hip_hsa_ext.h"
 #endif
 #include <fstream>
-#include <iomanip>
 #include <mutex>
-#include <sstream>
 #endif
 
 namespace mooncake {
@@ -194,15 +194,6 @@ static int openIPCHandle(const std::vector<unsigned char>& buffer,
 }
 
 #ifdef USE_HYGON
-static std::string ShareableHandleToHex(const hipFabricHandle_t& handle) {
-    const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&handle);
-    std::ostringstream oss;
-    for (size_t i = 0; i < sizeof(hipFabricHandle_t); ++i) {
-        oss << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(bytes[i]);
-    }
-    return oss.str();
-}
-
 static int openShareableHandle(const std::vector<unsigned char>& buffer,
                                size_t length, void** shm_addr) {
     /**
@@ -234,7 +225,6 @@ static int openShareableHandle(const std::vector<unsigned char>& buffer,
     }
 
     if (globalConfig().trace) {
-        LOG(INFO) << "HipTransport: Attaching fabric handle: " << ShareableHandleToHex(handle);
         LOG(INFO) << "HipTransport: " << num_devices  << " device(s)" << " attached shared memory at address " << *shm_addr;
     }
     return 0;
@@ -297,7 +287,7 @@ static int openShareableHandle(const std::vector<unsigned char>& buffer,
 }
 #endif
 
-static int getDeviceFromPointer(void* ptr) {
+static int getDeviceFromPointer(void* ptr, hipPointerAttribute_t* details = nullptr) {
     if (!ptr) {
         LOG(ERROR) << "HipTransport: null pointer passed to "
                       "getDeviceFromPointer";
@@ -311,6 +301,7 @@ static int getDeviceFromPointer(void* ptr) {
     }
 
     if (attributes.type == hipMemoryTypeDevice) {
+        if (details) *details = attributes;
         // GPU memory - return device ID
         return attributes.device;
     } else if (attributes.type == hipMemoryTypeHost ||
@@ -330,6 +321,33 @@ static int getDeviceFromPointer(void* ptr) {
         return -1;
     }
 }
+
+auto HipTransport::publishSlice(const TransferRequest& request,
+                                TransferTask& task, uint64_t dest_addr) -> Slice* {
+    auto* slice = getSliceCache().allocate();
+    slice->source_addr = static_cast<char*>(request.source);
+    slice->local.dest_addr = reinterpret_cast<void*>(dest_addr);
+    slice->length = request.length;
+    slice->opcode = request.opcode;
+    slice->task = &task;
+    slice->target_id = request.target_id;
+    slice->status = Slice::PENDING;
+    task.total_bytes = request.length;
+    task.slice_list.push_back(slice);
+    __sync_fetch_and_add(&task.slice_count, 1);
+    return slice;
+}
+
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
+static hip_batch::Range allocationRange(void* ptr) {
+    hipDeviceptr_t base{};
+    size_t bytes = 0;
+    if (!checkHip(hipMemGetAddressRange(&base, &bytes, (hipDeviceptr_t)ptr),
+                  "HIP source range"))
+        return {};
+    return {uint64_t(base), bytes};
+}
+#endif
 
 static int setDeviceContext(void* source_ptr, int& device_id) {
     // Get device ID from source pointer
@@ -505,7 +523,7 @@ static bool supportFabricMem() {
     return true;
 }
 
-#ifdef USE_HYGON
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
 static std::string getCopyKernelPath() {
     static std::string cached_path;
     static std::once_flag flag;
@@ -538,51 +556,17 @@ static std::string getCopyKernelPath() {
 }
 
 void HipTransport::loadCopyModule() {
-    if (module_loaded_) return;
-
-    int num_devices = 0;
-    if (!checkHip(hipGetDeviceCount(&num_devices), "HipTransport: hipGetDeviceCount failed")) {
+    const auto path = getCopyKernelPath();
+    hipModule_t module = nullptr;
+    if (path.empty() ||
+        !checkHip(hipGetDevice(&copy_device_), "HIP copy device") ||
+        !checkHip(hipModuleLoad(&module, path.c_str()), "HIP copy module"))
         return;
-    }
-
-    std::string kernel_path = getCopyKernelPath();
-    if (kernel_path.empty()) {
-        return;
-    }
-
-    int original_device = 0;
-    if (!checkHip(hipGetDevice(&original_device), "HipTransport: hipGetDevice failed")) {
-        return;
-    }
-
-    for (int device_id = 0; device_id < num_devices; ++device_id) {
-        if (!checkHip(hipSetDevice(device_id), "HipTransport: hipSetDevice failed")) {
-            return;
-        }
-
-        hipModule_t copy_module;
-        hipFunction_t copy_func;
-        hipError_t err = hipModuleLoad(&copy_module, kernel_path.c_str());
-        if (err != hipSuccess) {
-            LOG(ERROR) << "HipTransport: Failed to load copy_kernel.co: " << hipGetErrorString(err);
-            return;
-        }
-
-        err = hipModuleGetFunction(&copy_func, copy_module, "MCCopyKernel");
-        if (err != hipSuccess) {
-            LOG(ERROR) << "HipTransport: Failed to get MCCopyKernel function: " << hipGetErrorString(err);
-            checkHip(hipModuleUnload(copy_module), "HipTransport: Failed to unload copy module");
-            return;
-        }
-
-        device_copy_modules_[device_id] = copy_module;
-        device_copy_funcs_[device_id] = copy_func;
-    }
-
-    module_loaded_ = true;
-    LOG(INFO) << "HipTransport: Custom MCCopyKernel.co loaded on " << device_copy_funcs_.size() << " devices.";
-    checkHip(hipSetDevice(original_device), "HipTransport: hipSetDevice failed to restore original device");
-    return;
+    copy_module_ = module;
+    if (!checkHip(hipModuleGetFunction(&batch_kernel_, module,
+                                      "MCBatchCopyKernel"),
+                  "Missing MCBatchCopyKernel"))
+        batch_kernel_ = nullptr;
 }
 #endif
 
@@ -603,7 +587,7 @@ HipTransport::HipTransport()
         LOG(INFO) << "HipTransport: Using IPC for transfers";
 #endif
     } else {
-#ifdef USE_HYGON
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
         LOG(INFO) << "HipTransport: Using hylink fabric memory for transfers";
         loadCopyModule();
 #endif
@@ -626,11 +610,11 @@ HipTransport::~HipTransport() {
         }
     }
     remap_entries_.clear();
-#ifdef USE_HYGON
-    if (module_loaded_) {
-        for (auto &entry : device_copy_modules_) {
-            checkHip(hipModuleUnload(entry.second), "HipTransport: Failed to unload copy module");
-        }
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
+    if (copy_module_) {
+        HipDeviceGuard guard;
+        if (checkHip(hipSetDevice(copy_device_), "Module unload device"))
+            checkHip(hipModuleUnload(copy_module_), "HIP module unload");
     }
 #endif
 }
@@ -679,29 +663,12 @@ Status HipTransport::startAsyncTransfer(const TransferRequest& request,
         return Status::InvalidArgument("Failed to set device context");
     }
 
-    // Relocate shared memory address if needed
     uint64_t dest_addr = request.target_offset;
-    if (request.target_id != LOCAL_SEGMENT_ID) {
-        int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                             request.target_id);
-        if (rc) return Status::Memory("device memory not registered");
-    }
+    if (request.target_id != LOCAL_SEGMENT_ID &&
+        relocateSharedMemoryAddress(dest_addr, request.length, request.target_id))
+        return Status::Memory("device memory not registered");
 
-    task.total_bytes = request.length;
-
-    // Allocate and configure slice
-    Slice* slice = getSliceCache().allocate();
-    slice->source_addr = (char*)request.source;
-    slice->local.dest_addr = (char*)dest_addr;
-    slice->length = request.length;
-    slice->opcode = request.opcode;
-    slice->task = &task;
-    slice->target_id = request.target_id;
-    slice->status = Slice::PENDING;
-
-    task.slice_list.push_back(slice);
-
-    __sync_fetch_and_add(&task.slice_count, 1);
+    auto* slice = publishSlice(request, task, dest_addr);
 
     // Get event and stream from pools
     hipEvent_t event = event_pool_.getEvent(device_id);
@@ -715,92 +682,11 @@ Status HipTransport::startAsyncTransfer(const TransferRequest& request,
         return Status::Memory("Failed to get event or stream from pool");
     }
 
-    // Perform async memory copy
-#ifdef USE_HYGON
-    if (!use_fabric_mem_) {
-        if (slice->opcode == TransferRequest::READ) {
-            err = hipMemcpyAsync(slice->source_addr, (void*)slice->local.dest_addr,
-                                 slice->length, hipMemcpyDefault, stream);
-        } else {
-            err = hipMemcpyAsync((void*)slice->local.dest_addr, slice->source_addr,
-                                 slice->length, hipMemcpyDefault, stream);
-        }
-    } else {
-        // HSA ptr not support in hip API now, use kernel copy
-        uint64_t d_addr, s_addr, length;
-
-        if (slice->opcode == TransferRequest::READ) {
-            d_addr = (uint64_t)slice->source_addr;
-            s_addr = (uint64_t)slice->local.dest_addr;
-        } else {
-            d_addr = (uint64_t)slice->local.dest_addr;
-            s_addr = (uint64_t)slice->source_addr;
-        }
-        length = (uint64_t)slice->length;
-
-        if (globalConfig().trace) {
-            // check 16 bytes alignment for better performance
-            if ((d_addr % 16 != 0) || (s_addr % 16 != 0)) {
-                LOG(WARNING) << "HipTransport: 16-bytes Unaligned copy detected (d_addr: " << std::hex << d_addr
-                             << ", s_addr: " << std::hex << s_addr << "). Performance may be degraded." << std::dec;
-            }
-        }
-
-        void* args[] = { &d_addr, &s_addr, &length };
-        /**
-        * Grid Size Calculation Logic:
-        * Background Mode (Default): Limits the kernel to 20 blocks. Use MC_HIP_COPY_BLOCKS to adjust.
-        * Full Mode (MC_HIP_COPY_PERF=1): Scales grid size to data length for maximum.
-        */
-        int threads_per_block = 1024;
-        uint32_t blocks_per_grid = (length + threads_per_block - 1) / threads_per_block;
-        const char* env_perf = getenv("MC_HIP_COPY_PERF");
-        if (env_perf && strcmp(env_perf, "1") == 0) {
-            if (blocks_per_grid > 4194302LL) {
-                blocks_per_grid = 4194302LL;
-            }
-        } else {
-            const char* env_blocks = getenv("MC_HIP_COPY_BLOCKS");
-            if (blocks_per_grid > 8) {
-                blocks_per_grid = 8;
-            }
-            if (env_blocks) {
-                try {
-                    int value = std::stoi(env_blocks);
-                    if (value > 0) {
-                        blocks_per_grid = value;
-                    } else {
-                        LOG(WARNING) << "HipTransport: MC_HIP_COPY_BLOCKS value " << value
-                                    << " must be positive, using default "
-                                    << blocks_per_grid;
-                    }
-                } catch (...) {
-                    LOG(WARNING) << "HipTransport: Invalid MC_HIP_COPY_BLOCKS value, using default "
-                                << blocks_per_grid;
-                }
-            }
-        }
-
-        auto copy_func_it = device_copy_funcs_.find(device_id);
-        if (copy_func_it == device_copy_funcs_.end()) {
-            LOG(ERROR) << "HipTransport: No copy function found for device " << device_id;
-            slice->markFailed();
-            event_pool_.putEvent(event, device_id);
-            return Status::Memory("No copy function available for device");
-        }
-        err = hipModuleLaunchKernel(copy_func_it->second, blocks_per_grid, 1, 1,
-                                    threads_per_block, 1, 1, 0, stream, args, nullptr);
-    }
-#else
-    if (slice->opcode == TransferRequest::READ) {
-        err = hipMemcpyAsync(slice->source_addr, (void*)slice->local.dest_addr,
-                             slice->length, hipMemcpyDefault, stream);
-    } else {
-        err = hipMemcpyAsync((void*)slice->local.dest_addr, slice->source_addr,
-                             slice->length, hipMemcpyDefault, stream);
-    }
-#endif
-
+    // IPC and non-Hygon transports use the runtime copy API.
+    void* src = request.source;
+    void* dst = reinterpret_cast<void*>(dest_addr);
+    if (request.opcode == TransferRequest::READ) std::swap(src, dst);
+    err = hipMemcpyAsync(dst, src, request.length, hipMemcpyDefault, stream);
     if (!checkHip(err, "HipTransport: hipMemcpyAsync failed")) {
         slice->markFailed();
         event_pool_.putEvent(event, device_id);
@@ -810,12 +696,15 @@ Status HipTransport::startAsyncTransfer(const TransferRequest& request,
     // Record event on the stream
     err = hipEventRecord(event, stream);
     if (!checkHip(err, "HipTransport: hipEventRecord failed")) {
+        if (!checkHip(hipStreamSynchronize(stream), "Failed to drain unrecorded copy"))
+            drain_failed_.store(true);
+        (void)hipEventDestroy(event);
         slice->markFailed();
-        event_pool_.putEvent(event, device_id);
         return Status::Memory("HipTransport: Failed to record event");
     }
 
     // Store pending transfer info
+    pending.stream = stream;
     pending.event = event;
     pending.device_id = device_id;
     pending.slice = slice;
@@ -823,62 +712,271 @@ Status HipTransport::startAsyncTransfer(const TransferRequest& request,
     return Status::OK();
 }
 
-void HipTransport::synchronizePendingTransfers(
+bool HipTransport::synchronizePendingTransfers(
     std::vector<PendingTransfer>& pending_transfers) {
+    bool ok = true;
+    HipDeviceGuard guard;
     for (auto& pt : pending_transfers) {
-        // Wait for event to complete
-        hipError_t err = hipEventSynchronize(pt.event);
-        if (err == hipSuccess) {
+        if (checkHip(hipEventSynchronize(pt.event), "HIP transfer wait")) {
+            event_pool_.putEvent(pt.event, pt.device_id);
             pt.slice->markSuccess();
         } else {
-            LOG(ERROR) << "HipTransport: hipEventSynchronize failed: "
-                       << hipGetErrorString(err);
+            ok = false;
+            checkHip(hipSetDevice(pt.device_id), "HIP drain device");
+            if (!checkHip(hipStreamSynchronize(pt.stream), "HIP transfer drain"))
+                drain_failed_.store(true);
+            (void)hipEventDestroy(pt.event);
             pt.slice->markFailed();
         }
-
-        // Return event to pool
-        event_pool_.putEvent(pt.event, pt.device_id);
     }
+    return ok;
 }
+
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
+namespace {
+struct BatchItem {
+    uint64_t src, dst, bytes;
+};
+static_assert(sizeof(BatchItem) == 24);
+
+int resolveBatchDevice(uint64_t addr, hip_batch::Range& allocation) {
+    auto* ptr = reinterpret_cast<void*>(addr);
+    hipPointerAttribute_t attr{};
+    const int id = getDeviceFromPointer(ptr, &attr);
+    if (id < 0 || attr.isManaged || attr.hostPointer || attr.devicePointer != ptr)
+        return -1;
+    allocation = allocationRange(ptr);
+    return id;
+}
+
+// Both public entry points wait for completion before returning. Each calling
+// thread owns its staging buffers until the event has completed.
+struct BatchScratch {
+    BatchItem* host = nullptr;
+    BatchItem* gpu = nullptr;
+    BatchItem* mapped = nullptr;
+    size_t capacity = 0;
+    int device = -1;
+    bool poisoned = false;
+    BatchScratch() = default;
+    BatchScratch(const BatchScratch&) = delete;
+    BatchScratch& operator=(const BatchScratch&) = delete;
+    ~BatchScratch() {
+        if (poisoned || device < 0) return;
+        HipDeviceGuard guard;
+        if (hipSetDevice(device) != hipSuccess) return;
+        if (gpu) (void)hipFree(gpu);
+        if (host) (void)hipHostFree(host);
+    }
+    bool reserve(int id, size_t n) {
+        if (n <= capacity) return true;
+        const size_t bytes = n * sizeof(BatchItem);
+        void *h = nullptr, *g = nullptr;
+        if (!checkHip(hipHostMalloc(&h, bytes, hipHostMallocMapped),
+                      "Batch host buffer")) return false;
+        if (!checkHip(hipMalloc(&g, bytes), "Batch device buffer")) {
+            (void)hipHostFree(h);
+            return false;
+        }
+        if (gpu) (void)hipFree(gpu);
+        if (host) (void)hipHostFree(host);
+        void* alias = nullptr;
+        mapped = hipHostGetDevicePointer(&alias, h, 0) == hipSuccess
+                     ? static_cast<BatchItem*>(alias) : nullptr;
+        host = static_cast<BatchItem*>(h);
+        gpu = static_cast<BatchItem*>(g);
+        device = id;
+        capacity = n;
+        return true;
+    }
+};
+
+// A single kernel may process rows in any order. Check the final mapped
+// addresses (including READ reversal) and allow only read/read aliasing.
+bool independentCopies(std::vector<std::pair<uint64_t, uint64_t>>& writes,
+                       const BatchItem* ops) {
+    if (!std::is_sorted(writes.begin(), writes.end()))
+        std::sort(writes.begin(), writes.end());
+    for (size_t i = 1; i < writes.size(); ++i)
+        if (writes[i].first < writes[i - 1].second) return false;
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const auto& op = ops[i];
+        const auto end = op.src + op.bytes;
+        if (end <= writes.front().first || op.src >= writes.back().second)
+            continue;
+        // Disjoint writes sorted by start are also sorted by end.
+        auto it = std::upper_bound(writes.begin(), writes.end(), op.src,
+                                   [](uint64_t addr, const auto& interval) {
+                                       return addr < interval.second;
+                                   });
+        if (it != writes.end() && it->first < end) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+template <class RequestAt, class TaskAt>
+Status HipTransport::submitBatch(size_t n, RequestAt requestAt, TaskAt taskAt,
+                                 size_t& submitted) {
+    submitted = 0;
+    if (!n) return Status::OK();
+    HipDeviceGuard guard;
+    if (!batch_kernel_ || !checkHip(hipSetDevice(copy_device_), "HIP copy device"))
+        return Status::Memory("HIP batch kernel unavailable");
+
+    static thread_local std::unordered_map<int, BatchScratch> buffers;
+    auto& scratch = buffers[copy_device_];
+    if (scratch.poisoned || n > SIZE_MAX / sizeof(BatchItem) ||
+        !scratch.reserve(copy_device_, n))
+        return Status::Memory("HIP batch buffers unavailable");
+
+    hip_batch::Lookup lookup, local;
+    std::unordered_map<SegmentID, std::shared_ptr<const SegmentDesc>> peers;
+    auto relocate = [&](uint64_t& addr, uint64_t len, SegmentID id,
+                        hip_batch::Range* registration) -> int {
+        auto& peer = peers[id];
+        if (!peer) peer = metadata_->getSegmentDescByID(id);
+        if (!peer) return ERR_INVALID_ARGUMENT;
+        return relocateWithRange(addr, len, id, registration, *peer);
+    };
+
+    // Build the final table directly in pinned memory. No work is published
+    // until every range, dependency and peer registration has been checked.
+    std::vector<std::pair<uint64_t, uint64_t>> writes;
+    writes.reserve(n);
+    uint64_t longest = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& r = requestAt(i);
+        const auto src = reinterpret_cast<uint64_t>(r.source);
+        uint64_t dst = r.target_offset;
+        if (!src || !r.length || src > UINT64_MAX - r.length ||
+            dst > UINT64_MAX - r.length ||
+            (r.opcode != TransferRequest::WRITE && r.opcode != TransferRequest::READ))
+            return Status::Memory("Invalid HIP copy descriptor");
+        if (lookup.device(src, r.length, resolveBatchDevice) != copy_device_)
+            return Status::Memory("Invalid HIP allocation or wrong worker device");
+        if (r.target_id == LOCAL_SEGMENT_ID) {
+            if (local.device(dst, r.length, resolveBatchDevice) != copy_device_)
+                return Status::Memory("Invalid local HIP target");
+        } else if (lookup.relocate(dst, r.length, r.target_id, relocate)) {
+            return Status::Memory("Batch remote mapping failed");
+        }
+        auto& op = scratch.host[i];
+        op = {src, dst, r.length};
+        if (r.opcode == TransferRequest::READ) std::swap(op.src, op.dst);
+        writes.emplace_back(op.dst, op.dst + op.bytes);
+        longest = std::max(longest, op.bytes);
+    }
+    if (!independentCopies(writes, scratch.host))
+        return Status::Memory("Overlapping HIP batch access");
+    for (const auto& p : peers)
+        if (!registrationCurrent(p.first, *p.second))
+            return Status::Memory("Stale or unavailable HIP registration");
+
+    auto stream = stream_pool_.getNextStream(copy_device_);
+    if (!stream) return Status::Memory("No HIP batch stream");
+    auto event = event_pool_.getEvent(copy_device_);
+    if (!event) return Status::Memory("No HIP batch event");
+
+    std::vector<Slice*> slices;
+    slices.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& r = requestAt(i);
+        const auto& op = scratch.host[i];
+        auto addr = r.opcode == TransferRequest::READ ? op.src : op.dst;
+        slices.push_back(publishSlice(r, taskAt(i), addr));
+    }
+    submitted = n;
+
+    // One or two rows can be read directly from the pinned table. Both
+    // paths keep the staging buffers alive until the last chunk completes.
+    const bool direct = n <= 2 && scratch.mapped;
+    auto* table = direct ? scratch.mapped : scratch.gpu;
+    bool ok = direct ||
+              checkHip(hipMemcpyAsync(scratch.gpu, scratch.host,
+                                      n * sizeof(BatchItem),
+                                      hipMemcpyHostToDevice, stream),
+                       "Batch upload");
+    const unsigned blocks = std::min<uint64_t>(4096, (longest - 1) / 16384 + 1);
+    for (size_t first = 0; ok && first < n;) {
+        const unsigned rows = std::min<size_t>(65535, n - first);
+        auto addr = reinterpret_cast<uint64_t>(table + first);
+        void* args[] = {&addr};
+        ok = checkHip(hipModuleLaunchKernel(batch_kernel_, blocks, rows, 1,
+                                           256, 1, 1, 0, stream, args, nullptr),
+                      "Batch launch");
+        first += rows;
+    }
+    ok = ok && checkHip(hipEventRecord(event, stream), "Batch record") &&
+         checkHip(hipEventSynchronize(event), "Batch wait");
+    if (ok) {
+        event_pool_.putEvent(event, copy_device_);
+    } else {
+        scratch.poisoned = !checkHip(hipStreamSynchronize(stream), "Batch drain");
+        if (scratch.poisoned) drain_failed_.store(true);
+        (void)hipEventDestroy(event);
+    }
+    for (auto* slice : slices) {
+        if (ok) slice->markSuccess();
+        else slice->markFailed();
+    }
+    return ok ? Status::OK() : Status::Memory("Fabric batch copy failed");
+}
+#endif
 
 Status HipTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
+    std::shared_lock<std::shared_mutex> lifetime(register_mutex_);
+    if (drain_failed_.load())
+        return Status::Memory("Unconfirmed HIP completion; restart worker");
     auto& batch_desc = *((BatchDesc*)(batch_id));
-    if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
-        LOG(ERROR) << "HipTransport: Exceed the limitation of current batch's "
-                      "capacity";
+    auto& tasks = batch_desc.task_list;
+    const size_t first = tasks.size();
+    if (first > batch_desc.batch_size ||
+        entries.size() > batch_desc.batch_size - first) {
         return Status::InvalidArgument(
             "HipTransport: Exceed the limitation of capacity, batch id: " +
             std::to_string(batch_id));
     }
 
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
+    tasks.resize(first + entries.size());
+    for (size_t i = first; i < tasks.size(); ++i) tasks[i].batch_id = batch_id;
+    size_t submitted = 0;
+    auto status = submitRequests(
+        entries.size(),
+        [&](size_t i) -> const auto& { return entries[i]; },
+        [&](size_t i) -> auto& { return tasks[first + i]; }, submitted);
+    // Tasks without a published slice would poll as completed.
+    if (submitted < entries.size()) tasks.resize(first + submitted);
+    return status;
+}
 
-    // Submit async transfers and collect pending transfer info
+template <class RequestAt, class TaskAt>
+Status HipTransport::submitRequests(size_t n, RequestAt requestAt, TaskAt taskAt,
+                                    size_t& submitted) {
+#if defined(USE_HYGON) && !USE_FAKE_HIP_RPC
+    if (use_fabric_mem_)
+        return submitBatch(n, requestAt, taskAt, submitted);
+#endif
     std::vector<PendingTransfer> pending_transfers;
-    pending_transfers.reserve(entries.size());
-
-    for (auto& request : entries) {
-        TransferTask& task = batch_desc.task_list[task_id];
-        ++task_id;
-
+    pending_transfers.reserve(n);
+    for (; submitted < n; ++submitted) {
+        auto& task = taskAt(submitted);
         PendingTransfer pending;
-        Status status = startAsyncTransfer(request, task, pending);
+        auto status = startAsyncTransfer(requestAt(submitted), task, pending);
         if (!status.ok()) {
-            // Clean up any pending transfers we've already created
-            for (auto& pt : pending_transfers) {
-                event_pool_.putEvent(pt.event, pt.device_id);
-            }
+            // A later error must not release the registration lock mid-copy.
+            synchronizePendingTransfers(pending_transfers);
+            if (task.slice_count) ++submitted;
             return status;
         }
         pending_transfers.push_back(pending);
     }
 
     // Synchronize all pending transfers and mark slices as complete
-    synchronizePendingTransfers(pending_transfers);
-
-    return Status::OK();
+    return synchronizePendingTransfers(pending_transfers)
+               ? Status::OK() : Status::Memory("HIP transfer failed");
 }
 
 Status HipTransport::getTransferStatus(BatchID batch_id, size_t task_id,
@@ -915,39 +1013,25 @@ Status HipTransport::getTransferStatus(BatchID batch_id, size_t task_id,
 
 Status HipTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
-    // Submit async transfers and collect pending transfer info
-    std::vector<PendingTransfer> pending_transfers;
-    pending_transfers.reserve(task_list.size());
-
-    for (auto* task_ptr : task_list) {
-        assert(task_ptr);
-        auto& task = *task_ptr;
-        assert(task.request);
-        auto& request = *task.request;
-
-        PendingTransfer pending;
-        Status status = startAsyncTransfer(request, task, pending);
-        if (!status.ok()) {
-            // Clean up any pending transfers we've already created
-            for (auto& pt : pending_transfers) {
-                event_pool_.putEvent(pt.event, pt.device_id);
-            }
-            return status;
-        }
-        pending_transfers.push_back(pending);
-    }
-
-    // Synchronize all pending transfers and mark slices as complete
-    synchronizePendingTransfers(pending_transfers);
-
-    return Status::OK();
+    std::shared_lock<std::shared_mutex> lifetime(register_mutex_);
+    if (drain_failed_.load())
+        return Status::Memory("Unconfirmed HIP completion; restart worker");
+    for (auto* task : task_list)
+        if (!task || !task->request || task->request_count != 1)
+            return Status::InvalidArgument("Expected one HIP request per task");
+    size_t submitted = 0;
+    return submitRequests(
+        task_list.size(),
+        [&](size_t i) -> const auto& { return *task_list[i]->request; },
+        [&](size_t i) -> auto& { return *task_list[i]; }, submitted);
 }
 
 int HipTransport::registerLocalMemory(void* addr, size_t length,
                                       const std::string& location,
                                       bool remote_accessible,
                                       bool update_metadata) {
-    std::lock_guard<std::mutex> lock(register_mutex_);
+    std::unique_lock<std::shared_mutex> lock(register_mutex_);
+    if (drain_failed_.load()) return ERR_MEMORY;
 
     if (globalConfig().trace) {
         LOG(INFO) << "register memory: addr " << addr << ", length " << length;
@@ -1022,8 +1106,15 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
                       << " with real size " << real_size;
         }
         auto local_desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+        if (!local_desc) return ERR_INVALID_ARGUMENT;
         for (auto &entry : local_desc->buffers) {
-            if (entry.addr == (uint64_t)real_addr) {
+#ifdef ENABLE_MULTI_PROTOCOL
+            if (entry.protocol != "hip") continue;
+#endif
+            if (entry.addr == (uint64_t)real_addr && !entry.shm_name.empty()) {
+                if (entry.length != real_size ||
+                    !hip_batch::Range{entry.addr, entry.length}.contains(
+                        uint64_t(addr), length)) return ERR_INVALID_ARGUMENT;
                 if (globalConfig().trace) {
                     LOG(INFO) << "HipTransport: Memory region " << real_addr << " already registered, skipping.";
                 }
@@ -1031,13 +1122,16 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
             }
         }
         hipFabricHandle_t handle;
-        real_size = (real_size + kAlignment - 1) & ~(kAlignment - 1);
-        if (!checkHip(hipHsaExtRpcMemoryCreate(real_addr, real_size, &handle),
+        // RPC imports require rounded pages. Never advertise that padding
+        // as writable data in the peer descriptor.
+        if (!real_size || real_size > SIZE_MAX - (kAlignment - 1) ||
+            !hip_batch::Range{uint64_t(real_addr), real_size}.contains(
+                uint64_t(addr), length)) return ERR_INVALID_ARGUMENT;
+        const size_t export_size = (real_size + kAlignment - 1) &
+                                   ~size_t(kAlignment - 1);
+        if (!checkHip(hipHsaExtRpcMemoryCreate(real_addr, export_size, &handle),
                       "HipTransport: hipHsaExtRpcMemoryCreate failed")) {
             return -1;
-        }
-        if (globalConfig().trace) {
-            LOG(INFO) << "HipTransport: Created fabric handle: " << ShareableHandleToHex(handle);
         }
 
         (void)remote_accessible;
@@ -1045,6 +1139,9 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
         desc.addr = (uint64_t)real_addr;
         desc.length = real_size;
         desc.name = location;
+#ifdef ENABLE_MULTI_PROTOCOL
+        desc.protocol = "hip";
+#endif
         desc.shm_name = serializeBinaryData((const void*)&handle, sizeof(hipFabricHandle_t));
         return metadata_->addLocalMemoryBuffer(desc, true);
 #else
@@ -1094,72 +1191,116 @@ int HipTransport::registerLocalMemory(void* addr, size_t length,
 }
 
 int HipTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
+    std::unique_lock<std::shared_mutex> lock(register_mutex_);
+    if (drain_failed_.load()) return ERR_MEMORY;
     return metadata_->removeLocalMemoryBuffer(addr, update_metadata);
 }
 
 int HipTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                               uint64_t length,
                                               uint64_t target_id) {
-    auto desc = metadata_->getSegmentDescByID(target_id);
+    const auto desc = metadata_->getSegmentDescByID(target_id);
+    if (!desc) return ERR_INVALID_ARGUMENT;
+    return relocateWithRange(dest_addr, length, target_id, nullptr, *desc);
+}
 
-    // Search for matching buffer entry
-    for (auto& entry : desc->buffers) {
-        if (!entry.shm_name.empty() && entry.addr <= dest_addr &&
-            dest_addr + length <= entry.addr + entry.length) {
-            // Check if already remapped (shared lock)
-            remap_lock_.lockShared();
-            if (remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                auto shm_addr =
-                    remap_entries_[std::make_pair(target_id, entry.addr)]
-                        .shm_addr;
-                remap_lock_.unlockShared();
-                dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-                return 0;
-            }
-            remap_lock_.unlockShared();
-
-            RWSpinlock::WriteGuard lock_guard(remap_lock_);
-            if (!remap_entries_.count(std::make_pair(target_id, entry.addr))) {
-                std::vector<unsigned char> output_buffer;
-                deserializeBinaryData(entry.shm_name, output_buffer);
-
-                void* shm_addr = nullptr;
-                int rc = -1;
-
-                if (output_buffer.size() == sizeof(hipIpcMemHandle_t) &&
-                    !use_fabric_mem_) {
-                    rc = openIPCHandle(output_buffer, &shm_addr);
-#ifdef USE_HYGON
-                } else if (output_buffer.size() == sizeof(hipFabricHandle_t) &&
-                           use_fabric_mem_) {
-#else
-                } else if (output_buffer.size() == sizeof(hipxFabricHandle) &&
-                           use_fabric_mem_) {
+bool HipTransport::registrationCurrent(uint64_t id, const SegmentDesc& expected) {
+    // getSegmentDescByID can return a cached descriptor. Fetch by name
+    // without overwriting that cache, then confirm the ID is still bound.
+    // This is not a remote lease: owners must drain before freeing memory.
+    auto matches = [&](const SegmentDesc& d) {
+        if (d.name != expected.name || d.protocol != expected.protocol ||
+            d.buffers.size() != expected.buffers.size()) return false;
+        for (size_t i = 0; i < d.buffers.size(); ++i) {
+            const auto& a = d.buffers[i];
+            const auto& b = expected.buffers[i];
+#ifdef ENABLE_MULTI_PROTOCOL
+            if (a.protocol != b.protocol) return false;
+            if (a.protocol != "hip") continue;
 #endif
-                    rc = openShareableHandle(output_buffer, entry.length,
-                                             &shm_addr);
-                } else {
-                    LOG(ERROR) << "Mismatched HIP data transfer method";
-                    return -1;
-                }
+            if (a.addr != b.addr || a.length != b.length ||
+                a.shm_name != b.shm_name) return false;
+        }
+        return true;
+    };
+    if (expected.name.empty()) return false;
+    const auto current = metadata_->getSegmentDesc(expected.name);
+    if (!current || !matches(*current)) return false;
+    const auto bound = metadata_->getSegmentDescByID(id);
+    return bound && matches(*bound);
+}
 
-                if (rc != 0) {
-                    return -1;
-                }
+int HipTransport::relocateWithRange(uint64_t& dest_addr, uint64_t length,
+                                    uint64_t target_id,
+                                    hip_batch::Range* registration,
+                                    const SegmentDesc& desc) {
+    if (!length || dest_addr > UINT64_MAX - length)
+        return ERR_INVALID_ARGUMENT;
 
-                OpenedShmEntry shm_entry;
-                shm_entry.shm_addr = shm_addr;
-                shm_entry.length = entry.length;
-                remap_entries_[std::make_pair(target_id, entry.addr)] =
-                    shm_entry;
+    // Preserve first-match semantics for overlapping registrations. A page
+    // covered even partially by an earlier entry is not eligible for reuse.
+    const uint64_t page_start = dest_addr & ~(hip_batch::Lookup::page - 1);
+    for (const auto& entry : desc.buffers) {
+#ifdef ENABLE_MULTI_PROTOCOL
+        if (entry.protocol != "hip") continue;
+#endif
+        if (entry.shm_name.empty()) continue;
+        const hip_batch::Range region{entry.addr, entry.length};
+        if (!region.contains(dest_addr, length)) {
+            if (registration && entry.addr < page_start + hip_batch::Lookup::page &&
+                (entry.addr >= page_start || entry.length > page_start - entry.addr))
+                registration = nullptr;
+            continue;
+        }
+        const auto key = std::make_pair(target_id, entry.addr);
+        auto translate = [&](const OpenedShmEntry& opened) -> int {
+            const auto base = reinterpret_cast<uint64_t>(opened.shm_addr);
+            if (!base || opened.length != entry.length ||
+                opened.shm_name != entry.shm_name ||
+                base > UINT64_MAX - opened.length) {
+                // Never detach an import that another submission may use.
+                LOG(ERROR) << "HIP mapping changed or invalid; drain and reopen transport";
+                return ERR_INVALID_ARGUMENT;
+            }
+            if (registration) *registration = region;
+            dest_addr = base + (dest_addr - entry.addr);
+            return 0;
+        };
+        {
+            RWSpinlock::ReadGuard guard(remap_lock_);
+            auto it = remap_entries_.find(key);
+            if (it != remap_entries_.end()) return translate(it->second);
+        }
+        RWSpinlock::WriteGuard lock_guard(remap_lock_);
+        auto it = remap_entries_.find(key);
+        if (it == remap_entries_.end()) {
+            std::vector<unsigned char> output_buffer;
+            // Reject invalid wire data before decoding or attempting import.
+#ifdef USE_HYGON
+            constexpr size_t fabric_size = sizeof(hipFabricHandle_t);
+#else
+            constexpr size_t fabric_size = sizeof(hipxFabricHandle);
+#endif
+            const size_t expected =
+                use_fabric_mem_ ? fabric_size : sizeof(hipIpcMemHandle_t);
+            if (entry.shm_name.size() != 2 * expected) return ERR_INVALID_ARGUMENT;
+            try {
+                deserializeBinaryData(entry.shm_name, output_buffer);
+            } catch (const std::invalid_argument&) {
+                return ERR_INVALID_ARGUMENT;
             }
 
-            // Calculate relocated address
-            auto shm_addr =
-                remap_entries_[std::make_pair(target_id, entry.addr)].shm_addr;
-            dest_addr = dest_addr - entry.addr + ((uint64_t)shm_addr);
-            return 0;
+            if (output_buffer.size() != expected) return ERR_INVALID_ARGUMENT;
+            void* shm_addr = nullptr;
+            int rc = use_fabric_mem_
+                         ? openShareableHandle(output_buffer, entry.length, &shm_addr)
+                         : openIPCHandle(output_buffer, &shm_addr);
+            if (rc != 0) return -1;
+            if (!shm_addr) return ERR_INVALID_ARGUMENT;
+            it = remap_entries_.emplace(
+                key, OpenedShmEntry{shm_addr, entry.length, entry.shm_name}).first;
         }
+        return translate(it->second);
     }
     LOG(ERROR) << "Requested address " << (void*)dest_addr << " to "
                << (void*)(dest_addr + length) << " not found!";
