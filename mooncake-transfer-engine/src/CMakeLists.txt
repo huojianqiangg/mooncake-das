@@ -158,6 +158,11 @@ if(USE_COREX)
   target_link_libraries(transfer_engine PUBLIC cuda cudart rt)
 endif()
 
+if(USE_HYLINK)
+  include(transport/hylink_transport/hylink_batch_copy.cmake)
+  target_link_libraries(transfer_engine PRIVATE hylink_batch_copy)
+endif()
+
 if(USE_HIP)
   target_include_directories(transfer_engine PRIVATE ${HIP_INCLUDE_DIRS})
   target_link_libraries(transfer_engine PUBLIC hip::host rt)

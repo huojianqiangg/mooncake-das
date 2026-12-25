@@ -20,6 +20,7 @@
 #include <array>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -32,6 +33,11 @@
 #include "transport/transport.h"
 
 namespace mooncake {
+namespace hylink {
+struct Batch;
+struct Mapping;
+class Pool;
+}  // namespace hylink
 
 class TransferMetadata;
 
@@ -89,7 +95,7 @@ class HylinkTransport : public Transport {
         const std::vector<void*>& addr_list) override;
 
     int relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
-                                    uint64_t target_id);
+                                    uint64_t target_id, hylink::Mapping& peer);
 
     const char* getName() const override { return "hylink"; }
 
@@ -99,22 +105,14 @@ class HylinkTransport : public Transport {
     struct OpenedMapping {
         void* shm_addr = nullptr;
         uint64_t length = 0;
+        std::string encoded;
         hipMemGenericAllocationHandle_t fabric_handle = nullptr;
         std::unique_ptr<DtkFabricHandle> shareable;
     };
 
-    struct PendingTransfer {
-        hipEvent_t event;
-        int device_id;
-        Slice* slice;
-    };
+    template <class RequestAt, class TaskAt>
+    Status submitBatch(size_t n, RequestAt request, TaskAt task);
 
-    Status startAsyncTransfer(const TransferRequest& request,
-                              TransferTask& task, PendingTransfer& pending);
-    void synchronizePendingTransfers(
-        std::vector<PendingTransfer>& pending_transfers);
-
-    hipStream_t acquireStream(int device_id);
     void closeMapping(OpenedMapping& mapping);
 
     using RelocateMap = std::unordered_map<std::pair<uint64_t, uint64_t>,
@@ -123,13 +121,10 @@ class HylinkTransport : public Transport {
     RWSpinlock remap_lock_;
     RelocateMap remap_;
 
-    std::mutex register_mutex_;
+    std::shared_mutex register_mutex_;
     std::unordered_map<uint64_t, std::string> registered_exports_;
 
-    static constexpr int kStreamsPerDevice = 8;
-    std::mutex stream_pool_mutex_;
-    std::unordered_map<int, std::vector<hipStream_t>> stream_pools_;
-    std::unordered_map<int, size_t> stream_cursors_;
+    std::unique_ptr<hylink::Pool> pool_;
 
     static std::mutex fabric_alloc_mutex_;
     static std::unordered_set<void*> fabric_allocs_;

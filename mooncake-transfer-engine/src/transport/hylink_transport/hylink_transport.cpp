@@ -14,6 +14,8 @@
 
 #include "transport/hylink_transport/hylink_transport.h"
 
+#include "transport/hylink_transport/hylink_batch_copy.h"
+
 #include <glog/logging.h>
 
 #include <array>
@@ -130,34 +132,6 @@ int deviceFromLocation(const std::string& location) {
     }
 }
 
-int getDeviceFromPointer(void* ptr) {
-    hipPointerAttribute_t attributes;
-    hipError_t err = hipPointerGetAttributes(&attributes, ptr);
-    if (err != hipSuccess) {
-        (void)hipGetLastError();
-        return -1;
-    }
-    if (attributes.type == hipMemoryTypeDevice) return attributes.device;
-    return -1;
-}
-
-int setDeviceContext(void* source_ptr, int& device_id) {
-    device_id = getDeviceFromPointer(source_ptr);
-    if (device_id < 0) {
-        int current = 0;
-        if (hipGetDevice(&current) == hipSuccess) {
-            device_id = current;
-        } else {
-            device_id = 0;
-            (void)hipGetLastError();
-        }
-    }
-    return checkHip(hipSetDevice(device_id),
-                    "HylinkTransport: failed to set device context")
-               ? 0
-               : -1;
-}
-
 std::string encodeFabric(const DtkFabricHandle& fabric) {
     HylinkBlobHeader header{};
     header.magic = kHylinkMagic;
@@ -243,17 +217,13 @@ bool enablePeerAccess() {
 std::mutex HylinkTransport::fabric_alloc_mutex_;
 std::unordered_set<void*> HylinkTransport::fabric_allocs_;
 
-HylinkTransport::HylinkTransport() = default;
+HylinkTransport::HylinkTransport() : pool_(std::make_unique<hylink::Pool>()) {}
 
 HylinkTransport::~HylinkTransport() {
+    if (!pool_->drain()) return;
     RWSpinlock::WriteGuard guard(remap_lock_);
     for (auto& entry : remap_) closeMapping(entry.second);
     remap_.clear();
-    std::lock_guard<std::mutex> streams(stream_pool_mutex_);
-    for (auto& pool : stream_pools_) {
-        for (hipStream_t stream : pool.second) (void)hipStreamDestroy(stream);
-    }
-    stream_pools_.clear();
 }
 
 void* HylinkTransport::allocateFabricMemory(size_t size) {
@@ -383,31 +353,6 @@ int HylinkTransport::install(std::string& local_server_name,
     return 0;
 }
 
-hipStream_t HylinkTransport::acquireStream(int device_id) {
-    std::lock_guard<std::mutex> lock(stream_pool_mutex_);
-    auto& streams = stream_pools_[device_id];
-    if (streams.empty()) {
-        HipDeviceGuard guard(device_id);
-        if (!guard.set_ok()) return nullptr;
-        for (int i = 0; i < kStreamsPerDevice; ++i) {
-            hipStream_t stream = nullptr;
-            if (hipStreamCreate(&stream) == hipSuccess) {
-                streams.push_back(stream);
-            } else {
-                (void)hipGetLastError();
-            }
-        }
-        if (streams.empty()) {
-            stream_pools_.erase(device_id);
-            return nullptr;
-        }
-    }
-    size_t& cursor = stream_cursors_[device_id];
-    hipStream_t stream = streams[cursor % streams.size()];
-    ++cursor;
-    return stream;
-}
-
 void HylinkTransport::closeMapping(OpenedMapping& mapping) {
     if (mapping.shm_addr && mapping.length) {
         (void)hipMemUnmap((hipDeviceptr_t)mapping.shm_addr, mapping.length);
@@ -421,114 +366,72 @@ void HylinkTransport::closeMapping(OpenedMapping& mapping) {
     mapping.shareable.reset();
 }
 
-Status HylinkTransport::startAsyncTransfer(const TransferRequest& request,
-                                           TransferTask& task,
-                                           PendingTransfer& pending) {
-    int device_id = 0;
-    if (setDeviceContext(request.source, device_id) != 0) {
-        return Status::InvalidArgument("Failed to set device context");
+template <class RequestAt, class TaskAt>
+Status HylinkTransport::submitBatch(size_t n, RequestAt request, TaskAt task) {
+    std::shared_lock<std::shared_mutex> lifetime(register_mutex_);
+    hylink::Submission submission(n);
+    struct Target {
+        uint64_t addr;
+        hylink::Batch* batch;
+    };
+    std::vector<Target> targets(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& r = request(i);
+        if (!submission.add(*pool_, r, targets[i].addr, [&](uint64_t& dst) {
+                if (r.target_id == LOCAL_SEGMENT_ID)
+                    return submission.local.resolve(dst, r.length);
+                return submission.peer.translate(r.target_id, dst, r.length) ||
+                       relocateSharedMemoryAddress(dst, r.length, r.target_id,
+                                                   submission.peer) == 0;
+            }))
+            return Status::Memory("Invalid HyLink copy or unavailable device");
+        targets[i].batch = submission.batches.back().get();
     }
+    if (!submission.independent())
+        return Status::InvalidArgument("Overlapping HyLink copies");
 
-    uint64_t dest_addr = request.target_offset;
-    if (request.target_id != LOCAL_SEGMENT_ID) {
-        int rc = relocateSharedMemoryAddress(dest_addr, request.length,
-                                             request.target_id);
-        if (rc) return Status::Memory("device memory not registered");
+    for (size_t i = 0; i < n; ++i) {
+        const auto& r = request(i);
+        auto& t = task(i);
+        t.total_bytes = r.length;
+        auto* slice = getSliceCache().allocate();
+        slice->source_addr = static_cast<char*>(r.source);
+        slice->local.dest_addr = reinterpret_cast<char*>(targets[i].addr);
+        slice->length = r.length;
+        slice->opcode = r.opcode;
+        slice->task = &t;
+        slice->target_id = r.target_id;
+        slice->status = Slice::PENDING;
+        t.slice_list.push_back(slice);
+        __sync_fetch_and_add(&t.slice_count, 1);
     }
-
-    task.total_bytes = request.length;
-    Slice* slice = getSliceCache().allocate();
-    slice->source_addr = (char*)request.source;
-    slice->local.dest_addr = (char*)dest_addr;
-    slice->length = request.length;
-    slice->opcode = request.opcode;
-    slice->task = &task;
-    slice->target_id = request.target_id;
-    slice->status = Slice::PENDING;
-    task.slice_list.push_back(slice);
-    __sync_fetch_and_add(&task.slice_count, 1);
-
-    hipStream_t stream = acquireStream(device_id);
-    if (!stream) {
-        slice->markFailed();
-        return Status::Memory("Failed to get a Hylink copy stream");
+    for (auto& batch : submission.batches) batch->submit();
+    bool ok = true;
+    for (auto& batch : submission.batches)
+        if (!checkHip(batch->completion(true), "HyLink batch copy")) ok = false;
+    for (size_t i = 0; i < n; ++i) {
+        auto* slice = task(i).slice_list.back();
+        if (targets[i].batch->result.load() == hipSuccess)
+            slice->markSuccess();
+        else
+            slice->markFailed();
     }
-
-    void* src = nullptr;
-    void* dst = nullptr;
-    if (slice->opcode == TransferRequest::READ) {
-        dst = slice->source_addr;
-        src = (void*)slice->local.dest_addr;
-    } else {
-        src = slice->source_addr;
-        dst = (void*)slice->local.dest_addr;
-    }
-    hipError_t err =
-        hipMemcpyAsync(dst, src, slice->length, hipMemcpyDefault, stream);
-    if (!checkHip(err, "HylinkTransport: hipMemcpyAsync failed")) {
-        slice->markFailed();
-        return Status::Memory("HylinkTransport: async memory copy failed");
-    }
-
-    hipEvent_t event = nullptr;
-    err = hipEventCreateWithFlags(&event, hipEventDisableTiming);
-    if (err == hipSuccess) err = hipEventRecord(event, stream);
-    if (!checkHip(err, "HylinkTransport: hipEventRecord failed")) {
-        slice->markFailed();
-        if (event) (void)hipEventDestroy(event);
-        return Status::Memory("HylinkTransport: failed to record event");
-    }
-
-    pending.event = event;
-    pending.device_id = device_id;
-    pending.slice = slice;
-    return Status::OK();
-}
-
-void HylinkTransport::synchronizePendingTransfers(
-    std::vector<PendingTransfer>& pending_transfers) {
-    for (auto& pt : pending_transfers) {
-        HipDeviceGuard guard(pt.device_id);
-        hipError_t err = hipEventSynchronize(pt.event);
-        if (err == hipSuccess) {
-            pt.slice->markSuccess();
-        } else {
-            LOG(ERROR) << "HylinkTransport: hipEventSynchronize failed: "
-                       << hipGetErrorString(err);
-            pt.slice->markFailed();
-        }
-        (void)hipEventDestroy(pt.event);
-    }
+    return ok ? Status::OK() : Status::Memory("HyLink batch copy failed");
 }
 
 Status HylinkTransport::submitTransfer(
     BatchID batch_id, const std::vector<TransferRequest>& entries) {
-    auto& batch_desc = *((BatchDesc*)(batch_id));
-    if (batch_desc.task_list.size() + entries.size() > batch_desc.batch_size) {
-        LOG(ERROR) << "HylinkTransport: batch capacity exceeded";
-        return Status::InvalidArgument(
-            "HylinkTransport: batch capacity exceeded, batch id: " +
-            std::to_string(batch_id));
-    }
-
-    size_t task_id = batch_desc.task_list.size();
-    batch_desc.task_list.resize(task_id + entries.size());
-    std::vector<PendingTransfer> pending_transfers;
-    pending_transfers.reserve(entries.size());
-
-    for (auto& request : entries) {
-        TransferTask& task = batch_desc.task_list[task_id];
-        ++task_id;
-        PendingTransfer pending;
-        Status status = startAsyncTransfer(request, task, pending);
-        if (!status.ok()) {
-            for (auto& pt : pending_transfers) (void)hipEventDestroy(pt.event);
-            return status;
-        }
-        pending_transfers.push_back(pending);
-    }
-    synchronizePendingTransfers(pending_transfers);
-    return Status::OK();
+    auto& desc = *reinterpret_cast<BatchDesc*>(batch_id);
+    const size_t start = desc.task_list.size();
+    if (entries.size() > desc.batch_size - start)
+        return Status::InvalidArgument("HyLink batch capacity exceeded");
+    desc.task_list.resize(start + entries.size());
+    auto status = submitBatch(
+        entries.size(), [&](size_t i) -> const auto& { return entries[i]; },
+        [&](size_t i) -> auto& { return desc.task_list[start + i]; });
+    if (!status.ok() && !entries.empty() && !desc.task_list[start].slice_count)
+        desc.task_list.resize(start);
+    return status;
 }
 
 Status HylinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
@@ -558,21 +461,30 @@ Status HylinkTransport::getTransferStatus(BatchID batch_id, size_t task_id,
 
 Status HylinkTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
-    std::vector<PendingTransfer> pending_transfers;
-    pending_transfers.reserve(task_list.size());
-    for (auto* task_ptr : task_list) {
-        auto& task = *task_ptr;
-        auto& request = *task.request;
-        PendingTransfer pending;
-        Status status = startAsyncTransfer(request, task, pending);
-        if (!status.ok()) {
-            for (auto& pt : pending_transfers) (void)hipEventDestroy(pt.event);
-            return status;
+    // MultiTransport retains pre-created tasks even when preflight fails.
+    auto reject = [&] {
+        for (auto* task : task_list) {
+            if (!task || task->slice_count) continue;
+            auto* slice = getSliceCache().allocate();
+            slice->task = task;
+            slice->length = 0;
+            task->slice_list.push_back(slice);
+            task->slice_count = 1;
+            slice->markFailed();
         }
-        pending_transfers.push_back(pending);
+    };
+    for (auto* task : task_list) {
+        if (!task || !task->request || task->request_count != 1) {
+            reject();
+            return Status::InvalidArgument("Invalid HyLink task");
+        }
     }
-    synchronizePendingTransfers(pending_transfers);
-    return Status::OK();
+    auto status = submitBatch(
+        task_list.size(),
+        [&](size_t i) -> const auto& { return *task_list[i]->request; },
+        [&](size_t i) -> auto& { return *task_list[i]; });
+    if (!status.ok()) reject();
+    return status;
 }
 
 int HylinkTransport::registerLocalMemory(void* addr, size_t length,
@@ -580,7 +492,7 @@ int HylinkTransport::registerLocalMemory(void* addr, size_t length,
                                          bool remote_accessible,
                                          bool update_metadata) {
     (void)remote_accessible;
-    std::lock_guard<std::mutex> lock(register_mutex_);
+    std::unique_lock<std::shared_mutex> lock(register_mutex_);
 
     hipPointerAttribute_t attr;
     hipError_t attr_err = hipPointerGetAttributes(&attr, addr);
@@ -673,7 +585,7 @@ int HylinkTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
     } else {
         (void)hipGetLastError();
     }
-    std::lock_guard<std::mutex> lock(register_mutex_);
+    std::unique_lock<std::shared_mutex> lock(register_mutex_);
     auto registered = registered_exports_.find(key);
     // Registration skips host memory. Do not remove another transport's
     // metadata when unregistering an address that HyLink never exported.
@@ -703,7 +615,8 @@ int HylinkTransport::unregisterLocalMemory(void* addr, bool update_metadata) {
 
 int HylinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                                  uint64_t length,
-                                                 uint64_t target_id) {
+                                                 uint64_t target_id,
+                                                 hylink::Mapping& peer) {
     auto desc = metadata_->getSegmentDescByID(target_id);
     if (!desc) {
         LOG(ERROR) << "HylinkTransport: missing segment " << target_id;
@@ -712,7 +625,8 @@ int HylinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
 
     for (auto& entry : desc->buffers) {
         if (entry.shm_name.empty() || entry.addr > dest_addr ||
-            dest_addr + length > entry.addr + entry.length) {
+            !hylink::Range{entry.addr, entry.length}.contains(dest_addr,
+                                                              length)) {
             continue;
         }
 #ifdef ENABLE_MULTI_PROTOCOL
@@ -720,24 +634,12 @@ int HylinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
 #endif
 
         const auto key = std::make_pair(target_id, entry.addr);
-        {
-            remap_lock_.lockShared();
-            auto mapping = remap_.find(key);
-            if (mapping != remap_.end()) {
-                dest_addr =
-                    dest_addr - entry.addr +
-                    reinterpret_cast<uint64_t>(mapping->second.shm_addr);
-                remap_lock_.unlockShared();
-                return 0;
-            }
-            remap_lock_.unlockShared();
-        }
-
         RWSpinlock::WriteGuard guard(remap_lock_);
         auto existing = remap_.find(key);
         if (existing == remap_.end()) {
             OpenedMapping opened;
             opened.length = entry.length;
+            opened.encoded = entry.shm_name;
             // DTK fabric workaround: avoid reusing a stack handle address
             // across imports; keep each blob alive with its mapping.
             opened.shareable = std::make_unique<DtkFabricHandle>();
@@ -797,8 +699,11 @@ int HylinkTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
             }
             existing = remap_.emplace(key, std::move(opened)).first;
         }
-        dest_addr = dest_addr - entry.addr +
-                    reinterpret_cast<uint64_t>(existing->second.shm_addr);
+        auto& m = existing->second;
+        if (m.length != entry.length || m.encoded != entry.shm_name)
+            return ERR_INVALID_ARGUMENT;
+        peer = {{entry.addr, entry.length}, target_id, uint64_t(m.shm_addr)};
+        dest_addr = peer.mapped + (dest_addr - entry.addr);
         return 0;
     }
     LOG(ERROR) << "Requested address " << (void*)dest_addr << " to "

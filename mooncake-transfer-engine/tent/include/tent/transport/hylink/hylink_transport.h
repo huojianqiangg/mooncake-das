@@ -32,6 +32,12 @@
 #include "tent/runtime/transport.h"
 
 namespace mooncake {
+namespace hylink {
+struct Batch;
+struct Mapping;
+class Pool;
+}  // namespace hylink
+
 namespace tent {
 
 // TENT hylink transport for Hygon HCU memory over HSL (Hygon Scale-up
@@ -47,25 +53,13 @@ using DtkFabricHandle = std::array<unsigned char, kDtkFabricHandleBytes>;
 enum class HylinkHandleKind { kNone, kIpc, kFabric };
 
 struct HylinkTask {
-    Request request;
-    volatile TransferStatusEnum status_word;
-    volatile size_t transferred_bytes;
-    uint64_t target_addr = 0;
-    // Device of the source buffer. The remote handle import, the copy and
-    // the completion event all run under this device's context.
-    int device_id = -1;
-    hipEvent_t completion_event = nullptr;
+    std::shared_ptr<hylink::Batch> batch;
+    size_t length;
 };
 
 struct HylinkSubBatch : public Transport::SubBatch {
     std::vector<HylinkTask> task_list;
     size_t max_size = 0;
-    ~HylinkSubBatch() {
-        for (auto& task : task_list) {
-            if (task.completion_event)
-                (void)hipEventDestroy(task.completion_event);
-        }
-    }
     size_t size() const override { return task_list.size(); }
 };
 
@@ -80,6 +74,7 @@ class HylinkTransport : public Transport {
                    std::shared_ptr<Config> conf = nullptr) override;
 
     Status uninstall() override;
+    Status quiesce() override;
 
     Status allocateSubBatch(SubBatchRef& batch, size_t max_size) override;
 
@@ -118,28 +113,15 @@ class HylinkTransport : public Transport {
     struct OpenedMapping {
         void* shm_addr = nullptr;
         uint64_t length = 0;
+        std::string encoded;
         HylinkHandleKind kind = HylinkHandleKind::kNone;
         hipMemGenericAllocationHandle_t fabric_handle = nullptr;
         std::unique_ptr<DtkFabricHandle> shareable;
     };
 
-    // Per-device copy streams, created lazily on first use (mirrors the
-    // classic hip transport's stream pool: every task runs on the device
-    // of its source buffer).
-    hipStream_t acquireStream(int device_id);
-    // Issues the task's copy and records its completion event. Must be
-    // called with task.device_id as the current device.
-    Status submitTaskCopy(HylinkTask& task);
-    // Handles one request end to end under the source buffer's device
-    // context: validate, open the remote handle, submit the copy. Mirrors
-    // the classic hip transport's startAsyncTransfer.
-    Status startAsyncTransfer(const Request& request,
-                              const SegmentDescRef& local_segment,
-                              HylinkTask& task);
-
     Status relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                        uint64_t target_id,
-                                       HylinkHandleKind* kind = nullptr);
+                                       hylink::Mapping& peer);
 
     Status setPeerAccess();
 
@@ -172,10 +154,7 @@ class HylinkTransport : public Transport {
     RWSpinlock relocate_lock_;
     RelocateMap relocate_map_;
 
-    static constexpr int kStreamsPerDevice = 8;
-    std::mutex stream_pool_mutex_;
-    std::unordered_map<int, std::vector<hipStream_t>> stream_pools_;
-    std::unordered_map<int, size_t> stream_cursors_;
+    std::unique_ptr<hylink::Pool> pool_;
 
     mutable std::mutex register_mutex_;
     // hipMalloc / VMM base -> serialized export blob. Sub-allocations inside
